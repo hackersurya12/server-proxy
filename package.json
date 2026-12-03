@@ -1,0 +1,12 @@
+{
+  "name": "vercel-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Single-file CORS proxy for Vercel. Works with any http(s) site.",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "dev": "node api/proxy.js"
+  }
+}
