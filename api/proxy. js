@@ -1,0 +1,371 @@
+'use strict';
+
+/**
+ * Single-file CORS proxy for Vercel — works with any http(s) site.
+ * ==============================================================
+ *
+ *   GET /api/proxy?url=https%3A%2F%2Fexample.com
+ *
+ * Features
+ * --------
+ *   - CORS on every response (GET, HEAD, OPTIONS)
+ *   - follows redirects manually, re-checking every hop
+ *   - forwards Range / If-None-Match / If-Modified-Since
+ *   - streams the body (Readable.fromWeb) instead of buffering
+ *   - strips Content-Encoding/Content-Length when fetch already decoded
+ *   - SSRF guard: blocks localhost, private, link-local and metadata hosts
+ *   - optional ALLOW_HOSTS allowlist (default: any public host)
+ *
+ * No dependencies. Node 18+.
+ *
+ * Local test
+ * ----------
+ *   npm run dev
+ *   curl "http://127.0.0.1:3000/api/proxy?url=https%3A%2F%2Fexample.com"
+ */
+
+const dns = require('node:dns').promises;
+const net = require('node:net');
+const { Readable } = require('node:stream');
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+
+const TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS || 25000);
+const MAX_REDIRECTS = 5;
+
+const ALLOW = (process.env.ALLOW_HOSTS || '')
+  .split(',')
+  .map((s) => s.trim().toLowerCase().replace(/^\./, ''))
+  .filter(Boolean);
+const ALLOW_ALL = ALLOW.length === 0 || ALLOW.includes('*');
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/* ── response helpers ─────────────────────────────────────────────── */
+
+function setCors(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Range, Content-Type, Accept-Ranges, ETag, Last-Modified'
+  );
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+function json(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Length', Buffer.byteLength(body));
+  res.end(body);
+}
+
+/* ── host safety ──────────────────────────────────────────────────── */
+
+function stripBrackets(host) {
+  return String(host || '').replace(/^\[/, '').replace(/\]$/, '');
+}
+
+function hostMatches(host, rule) {
+  return host === rule || host.endsWith('.' + rule);
+}
+
+function isPrivateIPv4(ip) {
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = p;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  );
+}
+
+function isPrivateIPv6(ip) {
+  const s = ip.toLowerCase();
+  if (s === '::' || s === '::1') return true;
+  if (s.startsWith('fc') || s.startsWith('fd')) return true; // unique local
+  if (/^fe[89ab]/.test(s)) return true; // link-local
+  if (s.startsWith('ff')) return true; // multicast
+  const mapped = s.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isPrivateIPv4(mapped[1]);
+  return false;
+}
+
+async function assertPublicHost(hostname) {
+  const host = stripBrackets(hostname).toLowerCase().replace(/\.$/, '');
+  if (!host) throw new HttpError(400, 'Empty host.');
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new HttpError(403, `Blocked host: ${host}`);
+  }
+
+  const kind = net.isIP(host);
+  if (kind === 4) {
+    if (isPrivateIPv4(host)) throw new HttpError(403, `Blocked private address: ${host}`);
+    return;
+  }
+  if (kind === 6) {
+    if (isPrivateIPv6(host)) throw new HttpError(403, `Blocked private address: ${host}`);
+    return;
+  }
+
+  let records;
+  try {
+    records = await dns.lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new HttpError(502, `DNS lookup failed: ${host}`);
+  }
+  if (!records.length) throw new HttpError(502, `No DNS records: ${host}`);
+
+  for (const record of records) {
+    if (record.family === 4 && isPrivateIPv4(record.address)) {
+      throw new HttpError(403, `Blocked private address: ${record.address}`);
+    }
+    if (record.family === 6 && isPrivateIPv6(record.address)) {
+      throw new HttpError(403, `Blocked private address: ${record.address}`);
+    }
+  }
+}
+
+async function assertAllowed(url) {
+  const host = stripBrackets(url.hostname).toLowerCase().replace(/\.$/, '');
+  if (!ALLOW_ALL && !ALLOW.some((rule) => hostMatches(host, rule))) {
+    throw new HttpError(403, `Host not allowed: ${host}`);
+  }
+  await assertPublicHost(host);
+}
+
+/* ── request parsing ──────────────────────────────────────────────── */
+
+function parseTarget(req) {
+  let raw;
+  try {
+    const params = new URL(req.url, 'http://localhost').searchParams;
+    raw = params.get('url') || params.get('u');
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  raw = raw.trim();
+  if (!raw) return null;
+
+  if (raw.startsWith('//')) raw = 'https:' + raw;
+  else if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) raw = 'https://' + raw;
+
+  let target;
+  try {
+    target = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
+  return target;
+}
+
+/* ── upstream fetch (manual redirects, guarded) ───────────────────── */
+
+async function fetchUpstream(target, opts, signal) {
+  let current = target;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    await assertAllowed(current);
+
+    const headers = {
+      'User-Agent': UA,
+      Accept: opts.accept || '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Referer: current.origin + '/',
+    };
+    if (opts.range) headers.Range = opts.range;
+    if (opts.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch;
+    if (opts.ifModifiedSince) headers['If-Modified-Since'] = opts.ifModifiedSince;
+
+    const upstream = await fetch(current, {
+      method: opts.method,
+      headers,
+      redirect: 'manual',
+      signal,
+    });
+
+    if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+      const location = upstream.headers.get('location');
+      if (!location) return upstream;
+
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+
+      const next = new URL(location, current);
+      if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+        throw new HttpError(502, 'Redirect to an unsupported protocol.');
+      }
+      current = next;
+      continue;
+    }
+
+    return upstream;
+  }
+
+  throw new HttpError(502, 'Too many redirects.');
+}
+
+/* ── handler ──────────────────────────────────────────────────────── */
+
+module.exports = async function handler(req, res) {
+  setCors(res);
+
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    return res.end();
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.statusCode = 405;
+    res.setHeader('Allow', 'GET, HEAD, OPTIONS');
+    return res.end('Method Not Allowed');
+  }
+
+  const target = parseTarget(req);
+  if (!target) {
+    return json(res, 400, {
+      error: 'Missing or invalid ?url=',
+      usage: '/api/proxy?url=https%3A%2F%2Fexample.com',
+    });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+  let upstream;
+  try {
+    upstream = await fetchUpstream(
+      target,
+      {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        accept: req.headers.accept,
+        range: req.headers.range,
+        ifNoneMatch: req.headers['if-none-match'],
+        ifModifiedSince: req.headers['if-modified-since'],
+      },
+      controller.signal
+    );
+  } catch (err) {
+    clearTimeout(timer);
+    const timedOut = err && err.name === 'AbortError';
+    const status = err instanceof HttpError ? err.status : timedOut ? 504 : 502;
+    return json(res, status, {
+      error: timedOut ? 'Upstream timed out.' : (err && err.message) || 'Upstream fetch failed.',
+      target: target.href,
+    });
+  }
+  clearTimeout(timer);
+
+  res.statusCode = upstream.status;
+
+  for (const name of ['content-type', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
+    const value = upstream.headers.get(name);
+    if (value) res.setHeader(name, value);
+  }
+
+  // undici decodes gzip/br/deflate but leaves Content-Encoding and the
+  // compressed Content-Length in place. Strip both or the body gets cut off.
+  const encoding = (upstream.headers.get('content-encoding') || '').toLowerCase();
+  const decoded = encoding && encoding !== 'identity';
+  const length = upstream.headers.get('content-length');
+  if (length && !decoded) res.setHeader('Content-Length', length);
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (req.method === 'HEAD' || !upstream.body) {
+    try {
+      await upstream.body?.cancel();
+    } catch {}
+    return res.end();
+  }
+
+  const stream = Readable.fromWeb(upstream.body);
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    stream.on('error', () => {
+      try {
+        res.destroy();
+      } catch {}
+      finish();
+    });
+    res.on('error', () => {
+      try {
+        stream.destroy();
+      } catch {}
+      finish();
+    });
+    res.on('close', () => {
+      try {
+        stream.destroy();
+      } catch {}
+      finish();
+    });
+    res.on('finish', finish);
+    stream.pipe(res);
+  });
+};
+
+/* ── local dev server (ignored on Vercel) ─────────────────────────── */
+
+if (process.env.VERCEL !== '1' && require.main === module) {
+  const http = require('node:http');
+  const port = Number(process.env.PORT || 3000);
+
+  http
+    .createServer((req, res) => {
+      const path = new URL(req.url, 'http://localhost').pathname;
+      if (path === '/' || path === '/api') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(
+          JSON.stringify({
+            ok: true,
+            usage: '/api/proxy?url=https%3A%2F%2Fexample.com',
+          })
+        );
+        return;
+      }
+      Promise.resolve(module.exports(req, res)).catch((err) => {
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ error: err.message }));
+        } else {
+          res.destroy();
+        }
+      });
+    })
+    .listen(port, '127.0.0.1', () => {
+      console.log(`proxy on http://127.0.0.1:${port}/api/proxy?url=...`);
+    });
+}
